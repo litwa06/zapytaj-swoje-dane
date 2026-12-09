@@ -10,6 +10,7 @@ import time
 from google.genai import errors
 MODELS = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"] 
 TABLE = "dane"
+HISTORY_TURNS = 3 
 MAX_ROWS_SHOWN = 1000
 
 st.set_page_config(page_title="Zapytaj swoje dane", layout="wide")
@@ -112,10 +113,25 @@ def ask_model(prompt: str, system: str = SYSTEM_PROMPT) -> str:
     raise last_error
 
 
-def question_to_sql(df: pd.DataFrame, question: str) -> str:
-    prompt = f"{schema_description(df)}\n\nPytanie użytkownika: {question}"
-    return extract_sql(ask_model(prompt))
+def question_to_sql(df: pd.DataFrame, question: str, history: list[dict] | None = None) -> str:
+    return extract_sql(ask_model(build_prompt(df, question, history)))
 
+def history_description(history: list[dict] | None) -> str:
+    """Ostatnie udane pytania i ich SQL, żeby model rozumiał pytania typu 'a w kwietniu?'."""
+    if not history:
+        return ""
+    lines = ["Wcześniejsze pytania w tej rozmowie (od najstarszego):"]
+    for i, turn in enumerate(history[-HISTORY_TURNS:], start=1):
+        lines.append(f"{i}. Pytanie: {turn['question']}\n   SQL: {turn['sql']}")
+    lines.append(
+        "Jeśli nowe pytanie jest niepełne (np. 'a w kwietniu?', 'a dla Śląskiego?', "
+        "'posortuj malejąco'), potraktuj je jako zmianę ostatniego zapytania."
+    )
+    return "\n".join(lines) + "\n\n"
+
+
+def build_prompt(df: pd.DataFrame, question: str, history: list[dict] | None = None) -> str:
+    return f"{schema_description(df)}\n\n{history_description(history)}Pytanie użytkownika: {question}"
 
 # ---------- Etap 4: bezpieczeństwo i samonaprawianie ----------
 
@@ -137,9 +153,9 @@ def check_sql(sql: str) -> str | None:
     return None
 
 
-def answer(df: pd.DataFrame, question: str, max_fixes: int = 2):
+def answer(df: pd.DataFrame, question: str, history: list[dict] | None = None, max_fixes: int = 2):
     """Zwraca (sql, wynik, lista_prób). Przy błędzie prosi AI o poprawkę."""
-    sql = question_to_sql(df, question)
+    sql = question_to_sql(df, question, history)
     attempts = []
     for _ in range(max_fixes + 1):
         problem = check_sql(sql)
@@ -152,7 +168,7 @@ def answer(df: pd.DataFrame, question: str, max_fixes: int = 2):
         if len(attempts) > max_fixes:
             break
         fix_prompt = (
-            f"{schema_description(df)}\n\nPytanie użytkownika: {question}\n\n"
+            f"{build_prompt(df, question, history)}\n\n"
             f"Twoje poprzednie zapytanie:\n{sql}\n\nBłąd: {problem}\n"
             "Popraw zapytanie. Zwróć tylko poprawiony SELECT."
         )
@@ -186,7 +202,29 @@ def explain(question: str, sql: str, result: pd.DataFrame) -> str:
     )
     return ask_model(prompt, system="Jesteś analitykiem danych. Piszesz krótko i konkretnie.")
 
-
+def show_answer(msg: dict, key: str) -> None:
+    """Rysuje jedną odpowiedź: SQL, wynik, wykres, opis i przycisk pobierania."""
+    if msg.get("error"):
+        st.error(msg["error"])
+        return
+    with st.expander("Zapytanie SQL", expanded=False):
+        st.code(msg["sql"], language="sql")
+    if msg["result"] is None:
+        st.error("Nie udało się zbudować poprawnego zapytania. Spróbuj zadać pytanie inaczej.")
+        for bad_sql, problem in msg["attempts"]:
+            st.code(bad_sql, language="sql")
+            st.caption(problem)
+        return
+    if msg["attempts"]:
+        st.caption(f"Zapytanie zostało automatycznie poprawione (liczba błędów: {len(msg['attempts'])}).")
+    st.dataframe(msg["result"].head(MAX_ROWS_SHOWN))
+    draw_chart(msg["result"])
+    if msg.get("explanation"):
+        st.info(msg["explanation"])
+    st.download_button("Pobierz wynik jako CSV", msg["result"].to_csv(index=False).encode("utf-8"),
+                       file_name="wynik.csv", mime="text/csv", key=f"dl-{key}",
+                       on_click="ignore")
+    
 # Interfejs 
 
 st.title("Zapytaj swoje dane")
@@ -197,43 +235,48 @@ if file is None:
     st.stop()
 
 df = load_file(file)
+file_id = f"{file.name}-{file.size}"
+if st.session_state.get("file_id") != file_id:
+    st.session_state.file_id = file_id
+    st.session_state.messages = []
+
 with st.expander(f"Podgląd danych: {len(df)} wierszy, {df.shape[1]} kolumn"):
     st.dataframe(df.head(50))
 
-question = st.text_input("Twoje pytanie", placeholder="Np. która kategoria ma największą sprzedaż?")
+if st.session_state.messages and st.button("Wyczyść rozmowę"):
+    st.session_state.messages = []
+    st.rerun()
 
-if st.button("Zapytaj", type="primary") and question:
-    with st.spinner("Myślę..."):
-        try:
-            sql, result, attempts = answer(df, question)
-        except Exception as e:
-            st.error(f"Błąd połączenia z AI: {e}")
-            st.stop()
+for i, msg in enumerate(st.session_state.messages):
+    with st.chat_message("user"):
+        st.write(msg["question"])
+    with st.chat_message("assistant"):
+        show_answer(msg, key=str(i))
 
-    st.subheader("Zapytanie SQL")
-    st.code(sql, language="sql")
+question = st.chat_input("Zadaj pytanie, np. sprzedaż według kategorii, a potem: a w 2025?")
+if question:
+    with st.chat_message("user"):
+        st.write(question)
+        
+    history = [
+        {"question": m["question"], "sql": m["sql"]}
+        for m in st.session_state.messages
+        if m.get("result") is not None
+    ]
 
-    if result is None:
-        st.error("Nie udało się zbudować poprawnego zapytania. Spróbuj zadać pytanie inaczej.")
-        with st.expander("Szczegóły prób"):
-            for bad_sql, problem in attempts:
-                st.code(bad_sql, language="sql")
-                st.write(problem)
-        st.stop()
+    with st.chat_message("assistant"):
+        msg = {"question": question, "sql": "", "result": None, "attempts": [], "explanation": ""}
+        with st.spinner("Myślę..."):
+            try:
+                msg["sql"], msg["result"], msg["attempts"] = answer(df, question, history)
+            except Exception as e:
+                msg["error"] = f"Błąd połączenia z AI: {e}"
+        if msg["result"] is not None:
+            with st.spinner("Opisuję wynik..."):
+                try:
+                    msg["explanation"] = explain(question, msg["sql"], msg["result"])
+                except Exception as e:
+                    msg["explanation"] = f"(Opis niedostępny: {e})"
+        show_answer(msg, key=str(len(st.session_state.messages)))
 
-    if attempts:
-        st.caption(f"Zapytanie zostało automatycznie poprawione (liczba błędów: {len(attempts)}).")
-
-    st.subheader("Wynik")
-    st.dataframe(result.head(MAX_ROWS_SHOWN))
-    draw_chart(result)
-
-    with st.spinner("Opisuję wynik..."):
-        try:
-            st.info(explain(question, sql, result))
-        except Exception as e:
-            st.warning(f"Opis niedostępny: {e}")
-
-    st.download_button("Pobierz wynik jako CSV", result.to_csv(index=False).encode("utf-8"),
-                       file_name="wynik.csv", mime="text/csv",
-                       on_click="ignore")  
+    st.session_state.messages.append(msg)
