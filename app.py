@@ -1,6 +1,6 @@
 import re
 import unicodedata
-
+from pathlib import Path
 import duckdb
 import pandas as pd
 import streamlit as st
@@ -9,7 +9,6 @@ from google.genai import types
 import time
 from google.genai import errors
 MODELS = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"] 
-TABLE = "dane"
 HISTORY_TURNS = 3 
 MAX_ROWS_SHOWN = 1000
 
@@ -29,6 +28,9 @@ def clean_column(name: str) -> str:
         name = "k_" + name
     return name
 
+def table_names(files) -> list[str]:
+    """'Sprzedaż 2025.csv' -> 'sprzedaz_2025'; przy powtórzeniach _2, _3."""
+    return clean_columns(Path(f.name).stem for f in files)
 
 def clean_columns(columns) -> list[str]:
     """Czyści nazwy i dokleja _2, _3 przy powtórzeniach."""
@@ -52,9 +54,10 @@ def load_file(file) -> pd.DataFrame:
 
 #  Etap 2: DuckDB 
 
-def run_sql(df: pd.DataFrame, sql: str) -> pd.DataFrame:
+def run_sql(tables: dict[str, pd.DataFrame], sql: str) -> pd.DataFrame:
     con = duckdb.connect(config={"enable_external_access": False})
-    con.register(TABLE, df)
+    for name, df in tables.items():
+        con.register(name, df)
     try:
         return con.execute(sql).df()
     finally:
@@ -63,9 +66,12 @@ def run_sql(df: pd.DataFrame, sql: str) -> pd.DataFrame:
 
 #  Etap 3: pytanie -> SQL 
 
-SYSTEM_PROMPT = f"""Jesteś ekspertem SQL i piszesz zapytania dla DuckDB.
+SYSTEM_PROMPT = """Jesteś ekspertem SQL i piszesz zapytania dla DuckDB.
 Zasady:
-- Masz jedną tabelę o nazwie {TABLE}. Używaj tylko kolumn ze schematu.
+- Używaj tylko tabel i kolumn opisanych w schemacie.
+- Gdy pytanie dotyczy danych z kilku tabel, łącz je JOIN-em po kolumnach,
+  które mają takie same nazwy i pasujące wartości w przykładowych wierszach.
+- Przy JOIN-ach zawsze poprzedzaj nazwy kolumn nazwą tabeli lub aliasem.
 - Zwracasz WYŁĄCZNIE jedno zapytanie SELECT, bez komentarzy i wyjaśnień.
 - Nigdy nie modyfikujesz danych (żadnych INSERT, UPDATE, DELETE, DROP, CREATE).
 - Wyniki sortuj sensownie i dodawaj LIMIT 100, chyba że pytanie wymaga więcej.
@@ -75,10 +81,14 @@ Zasady:
 """
 
 
-def schema_description(df: pd.DataFrame, sample_rows: int = 5) -> str:
-    cols = "\n".join(f"- {c} ({t})" for c, t in df.dtypes.astype(str).items())
-    sample = df.head(sample_rows).to_csv(index=False)
-    return f"Tabela {TABLE}, kolumny:\n{cols}\n\nPrzykładowe wiersze (CSV):\n{sample}"
+def schema_description(tables: dict[str, pd.DataFrame], sample_rows: int = 3) -> str:
+    parts = []
+    for name, df in tables.items():
+        cols = "\n".join(f"- {c} ({t})" for c, t in df.dtypes.astype(str).items())
+        sample = df.head(sample_rows).to_csv(index=False)
+        parts.append(f"Tabela {name} ({len(df)} wierszy), kolumny:\n{cols}\n"
+                     f"Przykładowe wiersze (CSV):\n{sample}")
+    return "\n".join(parts)
 
 
 def extract_sql(text: str) -> str:
@@ -113,8 +123,8 @@ def ask_model(prompt: str, system: str = SYSTEM_PROMPT) -> str:
     raise last_error
 
 
-def question_to_sql(df: pd.DataFrame, question: str, history: list[dict] | None = None) -> str:
-    return extract_sql(ask_model(build_prompt(df, question, history)))
+def question_to_sql(tables: pd.DataFrame, question: str, history: list[dict] | None = None) -> str:
+    return extract_sql(ask_model(build_prompt(tables, question, history)))
 
 def history_description(history: list[dict] | None) -> str:
     """Ostatnie udane pytania i ich SQL, żeby model rozumiał pytania typu 'a w kwietniu?'."""
@@ -130,8 +140,8 @@ def history_description(history: list[dict] | None) -> str:
     return "\n".join(lines) + "\n\n"
 
 
-def build_prompt(df: pd.DataFrame, question: str, history: list[dict] | None = None) -> str:
-    return f"{schema_description(df)}\n\n{history_description(history)}Pytanie użytkownika: {question}"
+def build_prompt(tables: dict[str, pd.DataFrame], question: str, history: list[dict] | None = None) -> str:
+    return f"{schema_description(tables)}\n\n{history_description(history)}Pytanie użytkownika: {question}"
 
 # ---------- Etap 4: bezpieczeństwo i samonaprawianie ----------
 
@@ -153,22 +163,22 @@ def check_sql(sql: str) -> str | None:
     return None
 
 
-def answer(df: pd.DataFrame, question: str, history: list[dict] | None = None, max_fixes: int = 2):
+def answer(tables: dict[str, pd.DataFrame], question: str, history: list[dict] | None = None, max_fixes: int = 2):
     """Zwraca (sql, wynik, lista_prób). Przy błędzie prosi AI o poprawkę."""
-    sql = question_to_sql(df, question, history)
+    sql = question_to_sql(tables, question, history)
     attempts = []
     for _ in range(max_fixes + 1):
         problem = check_sql(sql)
         if problem is None:
             try:
-                return sql, run_sql(df, sql), attempts
+                return sql, run_sql(tables, sql), attempts
             except Exception as e:
                 problem = str(e).splitlines()[0]
         attempts.append((sql, problem))
         if len(attempts) > max_fixes:
             break
         fix_prompt = (
-            f"{build_prompt(df, question, history)}\n\n"
+            f"{build_prompt(tables, question, history)}\n\n"
             f"Twoje poprzednie zapytanie:\n{sql}\n\nBłąd: {problem}\n"
             "Popraw zapytanie. Zwróć tylko poprawiony SELECT."
         )
@@ -228,20 +238,26 @@ def show_answer(msg: dict, key: str) -> None:
 # Interfejs 
 
 st.title("Zapytaj swoje dane")
-st.caption("Do AI trafia tylko schemat tabeli i 5 przykładowych wierszy. Obliczenia wykonuje DuckDB.")
+st.caption("Do AI trafia tylko schemat tabel i 3 przykładowe wiersze z każdej. Obliczenia wykonuje DuckDB.")
 
-file = st.file_uploader("Wgraj plik CSV lub Excel", type=["csv", "xlsx", "xls"])
-if file is None:
+files = st.file_uploader("Wgraj jeden lub kilka plików CSV/Excel", type=["csv", "xlsx", "xls"],
+                         accept_multiple_files=True)
+if not files:
     st.stop()
 
-df = load_file(file)
-file_id = f"{file.name}-{file.size}"
+tables = {name: load_file(f) for name, f in zip(table_names(files), files)}
+
+# Inny zestaw plików = nowa rozmowa
+file_id = "|".join(f"{f.name}-{f.size}" for f in files)
 if st.session_state.get("file_id") != file_id:
     st.session_state.file_id = file_id
     st.session_state.messages = []
 
-with st.expander(f"Podgląd danych: {len(df)} wierszy, {df.shape[1]} kolumn"):
-    st.dataframe(df.head(50))
+with st.expander(f"Podgląd danych: {len(tables)} tabel(e)"):
+    for name, tab in zip(tables, st.tabs(list(tables))):
+        with tab:
+            st.caption(f"Tabela `{name}`: {len(tables[name])} wierszy, {tables[name].shape[1]} kolumn")
+            st.dataframe(tables[name].head(50))
 
 if st.session_state.messages and st.button("Wyczyść rozmowę"):
     st.session_state.messages = []
@@ -253,11 +269,11 @@ for i, msg in enumerate(st.session_state.messages):
     with st.chat_message("assistant"):
         show_answer(msg, key=str(i))
 
-question = st.chat_input("Zadaj pytanie, np. sprzedaż według kategorii, a potem: a w 2025?")
+question = st.chat_input("Zadaj pytanie, np. sprzedaż według miasta klienta")
 if question:
     with st.chat_message("user"):
         st.write(question)
-        
+
     history = [
         {"question": m["question"], "sql": m["sql"]}
         for m in st.session_state.messages
@@ -268,7 +284,7 @@ if question:
         msg = {"question": question, "sql": "", "result": None, "attempts": [], "explanation": ""}
         with st.spinner("Myślę..."):
             try:
-                msg["sql"], msg["result"], msg["attempts"] = answer(df, question, history)
+                msg["sql"], msg["result"], msg["attempts"] = answer(tables, question, history)
             except Exception as e:
                 msg["error"] = f"Błąd połączenia z AI: {e}"
         if msg["result"] is not None:
