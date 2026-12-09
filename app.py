@@ -8,6 +8,7 @@ from google import genai
 from google.genai import types
 import time
 from google.genai import errors
+from sqlalchemy import URL, create_engine, text
 MODELS = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"] 
 HISTORY_TURNS = 3 
 MAX_ROWS_SHOWN = 1000
@@ -63,12 +64,59 @@ def run_sql(tables: dict[str, pd.DataFrame], sql: str) -> pd.DataFrame:
     finally:
         con.close()
 
+# ---------- Baza danych (MySQL/MariaDB) ----------
+
+@st.cache_resource
+def get_engine(db_name: str):
+    """Jedno połączenie (pula) na bazę, tworzone raz na całą sesję serwera."""
+    cfg = st.secrets["bazy"][db_name]
+    url = URL.create(
+        "mysql+pymysql",
+        username=cfg["user"],
+        password=cfg["password"],
+        host=cfg.get("host", "127.0.0.1"),
+        port=int(cfg.get("port", 3306)),
+        database=cfg["database"],
+        query={"charset": "utf8mb4"},
+    )
+    # MariaDB: przerwij zapytanie po 10 s (w MySQL: SET SESSION max_execution_time=10000)
+    return create_engine(url, pool_pre_ping=True,
+                         connect_args={"init_command": "SET SESSION max_statement_time=10"})
+
+
+def run_sql_db(db_name: str, sql: str) -> pd.DataFrame:
+    with get_engine(db_name).connect() as conn:
+        return pd.read_sql(text(sql), conn)
+
+
+@st.cache_data(ttl=600)
+def db_schema(db_name: str, sample_rows: int = 3) -> tuple[str, dict[str, pd.DataFrame]]:
+    """Opis tabel z information_schema + kilka przykładowych wierszy z każdej."""
+    with get_engine(db_name).connect() as conn:
+        cols = pd.read_sql(text(
+            "SELECT table_name AS tabela, column_name AS kolumna, column_type AS typ "
+            "FROM information_schema.columns WHERE table_schema = DATABASE() "
+            "ORDER BY table_name, ordinal_position"), conn)
+        counts = pd.read_sql(text(
+            "SELECT table_name AS tabela, table_rows AS wiersze "
+            "FROM information_schema.tables WHERE table_schema = DATABASE()"), conn)
+        samples = {
+            t: pd.read_sql(text(f"SELECT * FROM `{t}` LIMIT {sample_rows}"), conn)
+            for t in cols["tabela"].unique()
+        }
+    rows = dict(zip(counts["tabela"], counts["wiersze"]))
+    parts = []
+    for t, group in cols.groupby("tabela", sort=False):
+        col_lines = "\n".join(f"- {r.kolumna} ({r.typ})" for r in group.itertuples())
+        parts.append(f"Tabela {t} (ok. {rows.get(t, '?')} wierszy), kolumny:\n{col_lines}\n"
+                     f"Przykładowe wiersze (CSV):\n{samples[t].to_csv(index=False)}")
+    return "\n".join(parts), samples
 
 #  Etap 3: pytanie -> SQL 
 
-SYSTEM_PROMPT = """Jesteś ekspertem SQL i piszesz zapytania dla DuckDB.
+SYSTEM_PROMPT = SQL_PROMPT_TEMPLATE = """Jesteś ekspertem SQL i piszesz zapytania w dialekcie {dialect}.
 Zasady:
-- Używaj tylko tabel i kolumn opisanych w schemacie.
+- Używaj wyłącznie funkcji dostępnych w dialekcie {dialect} (zwłaszcza przy datach).
 - Gdy pytanie dotyczy danych z kilku tabel, łącz je JOIN-em po kolumnach,
   które mają takie same nazwy i pasujące wartości w przykładowych wierszach.
 - Przy JOIN-ach zawsze poprzedzaj nazwy kolumn nazwą tabeli lub aliasem.
@@ -80,6 +128,8 @@ Zasady:
   SELECT 'Brak danych do odpowiedzi na to pytanie' AS komunikat
 """
 
+def sql_system_prompt(dialect: str) -> str:
+    return SQL_PROMPT_TEMPLATE.format(dialect=dialect)
 
 def schema_description(tables: dict[str, pd.DataFrame], sample_rows: int = 3) -> str:
     parts = []
@@ -103,7 +153,7 @@ def get_client():
     return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 
 
-def ask_model(prompt: str, system: str = SYSTEM_PROMPT) -> str:
+def ask_model(prompt: str, system: str) -> str:
     last_error = None
     for model in MODELS:
         for attempt in range(3):
@@ -123,8 +173,9 @@ def ask_model(prompt: str, system: str = SYSTEM_PROMPT) -> str:
     raise last_error
 
 
-def question_to_sql(tables: pd.DataFrame, question: str, history: list[dict] | None = None) -> str:
-    return extract_sql(ask_model(build_prompt(tables, question, history)))
+def question_to_sql(source: dict, question: str, history: list[dict] | None = None) -> str:
+    prompt = build_prompt(source, question, history)
+    return extract_sql(ask_model(prompt, sql_system_prompt(source["dialect"])))
 
 def history_description(history: list[dict] | None) -> str:
     """Ostatnie udane pytania i ich SQL, żeby model rozumiał pytania typu 'a w kwietniu?'."""
@@ -140,14 +191,15 @@ def history_description(history: list[dict] | None) -> str:
     return "\n".join(lines) + "\n\n"
 
 
-def build_prompt(tables: dict[str, pd.DataFrame], question: str, history: list[dict] | None = None) -> str:
-    return f"{schema_description(tables)}\n\n{history_description(history)}Pytanie użytkownika: {question}"
+def build_prompt(source: dict, question: str, history: list[dict] | None = None) -> str:
+    return f"{source['schema']}\n\n{history_description(history)}Pytanie użytkownika: {question}"
 
 # ---------- Etap 4: bezpieczeństwo i samonaprawianie ----------
 
 FORBIDDEN = re.compile(
     r"\b(insert|update|delete|drop|create|alter|attach|detach|copy|export|import|"
-    r"install|load|pragma|call|set|grant|truncate)\b|read_\w+\s*\(",
+    r"install|load|pragma|call|set|grant|truncate)\b|read_\w+\s*\("
+    r"|into\s+(outfile|dumpfile)|load_file\s*\(|sleep\s*\(|benchmark\s*\(",
     re.IGNORECASE,
 )
 
@@ -163,26 +215,26 @@ def check_sql(sql: str) -> str | None:
     return None
 
 
-def answer(tables: dict[str, pd.DataFrame], question: str, history: list[dict] | None = None, max_fixes: int = 2):
+def answer(source: dict, question: str, history: list[dict] | None = None, max_fixes: int = 2):
     """Zwraca (sql, wynik, lista_prób). Przy błędzie prosi AI o poprawkę."""
-    sql = question_to_sql(tables, question, history)
+    sql = question_to_sql(source, question, history)
     attempts = []
     for _ in range(max_fixes + 1):
         problem = check_sql(sql)
         if problem is None:
             try:
-                return sql, run_sql(tables, sql), attempts
+                return sql, source["run"](sql), attempts
             except Exception as e:
                 problem = str(e).splitlines()[0]
         attempts.append((sql, problem))
         if len(attempts) > max_fixes:
             break
         fix_prompt = (
-            f"{build_prompt(tables, question, history)}\n\n"
+            f"{build_prompt(source, question, history)}\n\n"
             f"Twoje poprzednie zapytanie:\n{sql}\n\nBłąd: {problem}\n"
             "Popraw zapytanie. Zwróć tylko poprawiony SELECT."
         )
-        sql = extract_sql(ask_model(fix_prompt))
+        sql = extract_sql(ask_model(fix_prompt, sql_system_prompt(source["dialect"])))
     return sql, None, attempts
 
 
@@ -238,42 +290,71 @@ def show_answer(msg: dict, key: str) -> None:
 # Interfejs 
 
 st.title("Zapytaj swoje dane")
-st.caption("Do AI trafia tylko schemat tabel i 3 przykładowe wiersze z każdej. Obliczenia wykonuje DuckDB.")
 
-files = st.file_uploader("Wgraj jeden lub kilka plików CSV/Excel", type=["csv", "xlsx", "xls"],
-                         accept_multiple_files=True)
-if not files:
-    st.stop()
+# Wybór źródła danych
+modes = ["Pliki CSV/Excel"]
+if "bazy" in st.secrets:
+    modes.append("Baza danych")
+mode = st.sidebar.radio("Źródło danych", modes)
 
-tables = {name: load_file(f) for name, f in zip(table_names(files), files)}
+if mode == "Baza danych":
+    db_name = st.sidebar.selectbox("Baza", list(st.secrets["bazy"]))
+    try:
+        schema, preview = db_schema(db_name)
+    except Exception as e:
+        st.error(f"Nie mogę połączyć się z bazą „{db_name}”: {e}")
+        st.stop()
+    source = {
+        "dialect": "MySQL/MariaDB",
+        "schema": schema,
+        "run": lambda sql: run_sql_db(db_name, sql),
+    }
+    source_id = f"db:{db_name}"
+    st.caption(f"Baza „{db_name}”. Do AI trafia tylko schemat i 3 przykładowe wiersze z każdej tabeli.")
+else:
+    files = st.file_uploader("Wgraj jeden lub kilka plików CSV/Excel", type=["csv", "xlsx", "xls"],
+                             accept_multiple_files=True)
+    if not files:
+        st.stop()
+    tables = {name: load_file(f) for name, f in zip(table_names(files), files)}
+    preview = tables
+    source = {
+        "dialect": "DuckDB",
+        "schema": schema_description(tables),
+        "run": lambda sql: run_sql(tables, sql),
+    }
+    source_id = "|".join(f"{f.name}-{f.size}" for f in files)
+    st.caption("Do AI trafia tylko schemat tabel i 3 przykładowe wiersze z każdej. Obliczenia wykonuje DuckDB.")
 
-# Inny zestaw plików = nowa rozmowa
-file_id = "|".join(f"{f.name}-{f.size}" for f in files)
-if st.session_state.get("file_id") != file_id:
-    st.session_state.file_id = file_id
+# Inne źródło = nowa rozmowa
+if st.session_state.get("source_id") != source_id:
+    st.session_state.source_id = source_id
     st.session_state.messages = []
 
-with st.expander(f"Podgląd danych: {len(tables)} tabel(e)"):
-    for name, tab in zip(tables, st.tabs(list(tables))):
+with st.expander(f"Podgląd danych: {len(preview)} tabel(e)"):
+    for name, tab in zip(preview, st.tabs(list(preview))):
         with tab:
-            st.caption(f"Tabela `{name}`: {len(tables[name])} wierszy, {tables[name].shape[1]} kolumn")
-            st.dataframe(tables[name].head(50))
+            st.caption(f"Tabela `{name}` (pierwsze wiersze)")
+            st.dataframe(preview[name].head(50))
 
 if st.session_state.messages and st.button("Wyczyść rozmowę"):
     st.session_state.messages = []
     st.rerun()
 
+# Dotychczasowa rozmowa
 for i, msg in enumerate(st.session_state.messages):
     with st.chat_message("user"):
         st.write(msg["question"])
     with st.chat_message("assistant"):
         show_answer(msg, key=str(i))
 
+# Nowe pytanie
 question = st.chat_input("Zadaj pytanie, np. sprzedaż według miasta klienta")
 if question:
     with st.chat_message("user"):
         st.write(question)
 
+    # Model widzi tylko udane wcześniejsze wymiany
     history = [
         {"question": m["question"], "sql": m["sql"]}
         for m in st.session_state.messages
@@ -284,7 +365,7 @@ if question:
         msg = {"question": question, "sql": "", "result": None, "attempts": [], "explanation": ""}
         with st.spinner("Myślę..."):
             try:
-                msg["sql"], msg["result"], msg["attempts"] = answer(tables, question, history)
+                msg["sql"], msg["result"], msg["attempts"] = answer(source, question, history)
             except Exception as e:
                 msg["error"] = f"Błąd połączenia z AI: {e}"
         if msg["result"] is not None:
