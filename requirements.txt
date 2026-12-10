@@ -5,3 +5,4 @@ google-genai
 openpyxl
 sqlalchemy
 pymysql
+plotly

@@ -3,6 +3,7 @@ import unicodedata
 from pathlib import Path
 import duckdb
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -240,20 +241,56 @@ def answer(source: dict, question: str, history: list[dict] | None = None, max_f
 
 # Etap 5: wykres i komentarz 
 
-def draw_chart(result: pd.DataFrame) -> None:
-    if result.shape[1] != 2 or len(result) < 2:
-        return
-    x, y = result.columns
-    if not pd.api.types.is_numeric_dtype(result[y]):
-        return
-    is_time = pd.api.types.is_datetime64_any_dtype(result[x]) or any(
-        w in x for w in ("data", "dzien", "miesiac", "rok", "date", "month", "year")
-    )
-    if is_time:
-        st.line_chart(result, x=x, y=y)
-    else:
-        st.bar_chart(result, x=x, y=y)
+CHART_TYPES = ["Słupkowy", "Liniowy", "Kołowy", "Punktowy", "Brak"]
+TIME_WORDS = ("data", "dzien", "tydzien", "miesiac", "kwartal", "rok", "date", "day", "week", "month", "year")
 
+
+def is_time_column(result: pd.DataFrame, col: str) -> bool:
+    return pd.api.types.is_datetime64_any_dtype(result[col]) or any(w in col for w in TIME_WORDS)
+
+
+def guess_chart(result: pd.DataFrame) -> str:
+    """Wybiera typ wykresu na podstawie kształtu wyniku."""
+    cols = list(result.columns)
+    numeric = [c for c in cols if pd.api.types.is_numeric_dtype(result[c])]
+    if len(result) < 2 or not numeric or len(cols) > 3:
+        return "Brak"
+    if is_time_column(result, cols[0]):
+        return "Liniowy"
+    if len(cols) == 2 and len(numeric) == 2:
+        return "Punktowy"
+    return "Słupkowy"
+
+
+def draw_chart(result: pd.DataFrame, key: str) -> None:
+    auto = guess_chart(result)
+    if auto == "Brak":
+        return
+
+    choice = st.segmented_control("Wykres", CHART_TYPES, default=auto, key=f"chart-type-{key}")
+    if choice in (None, "Brak"):
+        return
+
+    cols = list(result.columns)
+    numeric = [c for c in cols if pd.api.types.is_numeric_dtype(result[c])]
+    x, y = cols[0], numeric[-1]
+    # Trzecia, nienumeryczna kolumna (np. kategoria) = osobny kolor dla każdej wartości
+    color = next((c for c in cols[1:] if c != y and c not in numeric), None)
+
+    if choice == "Słupkowy":
+        fig = px.bar(result, x=x, y=y, color=color, barmode="group")
+    elif choice == "Liniowy":
+        fig = px.line(result.sort_values(x), x=x, y=y, color=color, markers=True)
+    elif choice == "Kołowy":
+        fig = px.pie(result, names=x, values=y)
+    else:  # Punktowy
+        if len(numeric) >= 2:
+            fig = px.scatter(result, x=numeric[0], y=numeric[1], color=color, hover_data=cols)
+        else:
+            fig = px.scatter(result, x=x, y=y, color=color)
+
+    fig.update_layout(margin=dict(l=10, r=10, t=30, b=10), legend_title_text="")
+    st.plotly_chart(fig, key=f"chart-{key}")
 
 def explain(question: str, sql: str, result: pd.DataFrame) -> str:
     prompt = (
@@ -280,7 +317,7 @@ def show_answer(msg: dict, key: str) -> None:
     if msg["attempts"]:
         st.caption(f"Zapytanie zostało automatycznie poprawione (liczba błędów: {len(msg['attempts'])}).")
     st.dataframe(msg["result"].head(MAX_ROWS_SHOWN))
-    draw_chart(msg["result"])
+    draw_chart(msg["result"], key)
     if msg.get("explanation"):
         st.info(msg["explanation"])
     st.download_button("Pobierz wynik jako CSV", msg["result"].to_csv(index=False).encode("utf-8"),
